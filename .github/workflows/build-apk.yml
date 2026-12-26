@@ -18,6 +18,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Auto-extract mahachat-app.zip if uploaded directly as ZIP
+        run: |
+          if [ ! -f "package.json" ]; then
+            if [ -f "mahachat-app.zip" ]; then
+              echo "Found mahachat-app.zip — extracting..."
+              unzip -o mahachat-app.zip -d .
+            else
+              ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$ZIP_FILE" ]; then
+                echo "Found $ZIP_FILE — extracting..."
+                unzip -o "$ZIP_FILE" -d .
+              fi
+            fi
+          fi
+          ls -la
+
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
@@ -121,6 +137,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Auto-extract mahachat-app.zip if uploaded directly as ZIP
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "package.json")) {
+            if (Test-Path "mahachat-app.zip") {
+              Write-Host "Found mahachat-app.zip — extracting..."
+              Expand-Archive -Path "mahachat-app.zip" -DestinationPath "." -Force
+            } else {
+              $zip = Get-ChildItem -Filter "*.zip" | Select-Object -First 1
+              if ($zip) {
+                Write-Host "Found $($zip.Name) — extracting..."
+                Expand-Archive -Path $zip.FullName -DestinationPath "." -Force
+              }
+            }
+          }
+          Get-ChildItem
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
