@@ -1,0 +1,203 @@
+name: Build & Auto-Release MahaChat (Signed APK + Windows EXE)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web assets
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+          VITE_FIREBASE_APP_CHECK_SITE_KEY: ${{ secrets.VITE_FIREBASE_APP_CHECK_SITE_KEY }}
+          VITE_TURN_URL: ${{ secrets.VITE_TURN_URL }}
+          VITE_TURN_USERNAME: ${{ secrets.VITE_TURN_USERNAME }}
+          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+        run: npm run build
+
+      - name: Initialize Capacitor Android & apply MahaChat icon/splash
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx @capacitor/assets generate --android || true
+          npx cap sync android
+
+      - name: Stamp Android versionCode and versionName
+        run: |
+          sed -i "s/versionCode [0-9]\+/versionCode ${{ github.run_number }}/g" android/app/build.gradle
+          sed -i "s/versionName \".*\"/versionName \"1.0.${{ github.run_number }}\"/g" android/app/build.gradle
+
+      - name: Build unsigned release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Sign Android APK (Production Keystore Secret or Auto-Generated Keystore)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="MahaChat-aligned.apk"
+          SIGNED_APK="MahaChat-signed.apk"
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > release.keystore
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks release.keystore \
+              --ks-pass "pass:$KEYSTORE_PASS" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:${KEY_PASS:-$KEYSTORE_PASS}" \
+              --out "$SIGNED_APK" "$ALIGNED_APK"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set. Signing with auto-generated fallback keystore."
+            keytool -genkey -v -keystore fallback.keystore -alias mahachat \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass mahachat123 -keypass mahachat123 \
+              -dname "CN=MahaChat, OU=App, O=MahaChat, L=IN, S=UP, C=IN"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks fallback.keystore \
+              --ks-pass pass:mahachat123 \
+              --ks-key-alias mahachat \
+              --key-pass pass:mahachat123 \
+              --out "$SIGNED_APK" "$ALIGNED_APK"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+
+      - name: Upload Signed APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahachat-android-apk
+          path: MahaChat-signed.apk
+
+  build-windows-exe:
+    name: Build Windows EXE Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Stamp package version for Electron auto-updater
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $pkg.version = "1.0.${{ github.run_number }}"
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content package.json
+
+      - name: Build web assets & Windows EXE
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+          VITE_FIREBASE_APP_CHECK_SITE_KEY: ${{ secrets.VITE_FIREBASE_APP_CHECK_SITE_KEY }}
+          VITE_TURN_URL: ${{ secrets.VITE_TURN_URL }}
+          VITE_TURN_USERNAME: ${{ secrets.VITE_TURN_USERNAME }}
+          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+        run: |
+          npm run build
+          npx electron-builder --win nsis --publish never
+
+      - name: Upload Windows EXE & Auto-Update Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahachat-windows-exe
+          path: |
+            release/MahaChat-Setup.exe
+            release/latest.yml
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android-apk, build-windows-exe]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mahachat-android-apk
+          path: dist-release
+
+      - name: Download Windows EXE Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mahachat-windows-exe
+          path: dist-release
+
+      - name: Create GitHub Release v1.0.${{ github.run_number }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: MahaChat v1.0.${{ github.run_number }}
+          body: |
+            ## MahaChat v1.0.${{ github.run_number }}
+            Automatic build from GitHub Actions:
+            - **Android Signed APK:** `MahaChat-signed.apk`
+            - **Windows Installer EXE:** `MahaChat-Setup.exe`
+            - **Auto-Update Metadata:** `latest.yml`
+          files: |
+            dist-release/MahaChat-signed.apk
+            dist-release/MahaChat-Setup.exe
+            dist-release/latest.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
